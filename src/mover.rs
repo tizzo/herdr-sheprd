@@ -166,6 +166,7 @@ fn moved_pane(r: &Value) -> Result<(String, String, String)> {
 
 pub struct Moved {
     pub workspace_id: String,
+    pub tab_id: String,
 }
 
 pub fn move_tab(h: &Herdr, snap: &Snapshot, tab_id: &str, dest: &Dest) -> Result<Moved> {
@@ -223,6 +224,7 @@ pub fn move_tab(h: &Herdr, snap: &Snapshot, tab_id: &str, dest: &Dest) -> Result
     }
     Ok(Moved {
         workspace_id: new_ws,
+        tab_id: new_tab,
     })
 }
 

@@ -1,8 +1,9 @@
 #!/bin/bash
 # Populate the "hmdemo" herdr session with fake-but-realistic data for the README recording.
-# Usage: herdr --session hmdemo server &  then  DEMO_HOME=/tmp/demohome docs/demo/fixture.sh
+# Usage: docs/demo/start-server.sh hmdemo /tmp/demohome/.server && DEMO_HOME=/tmp/demohome docs/demo/fixture.sh
+# (HERDR_DEMO_SESSION picks another session name.)
 H="${DEMO_HOME:?set DEMO_HOME}"; mkdir -p "$H"/code/{billing-api,web-app,infra} "$H"/notes
-export HERDR_SOCKET_PATH="$HOME/.config/herdr/sessions/hmdemo/herdr.sock"; unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_ENV
+export HERDR_SOCKET_PATH="$HOME/.config/herdr/sessions/${HERDR_DEMO_SESSION:-hmdemo}/herdr.sock"; unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_ENV
 for w in $(herdr workspace list | jq -r '.result.workspaces[].workspace_id'); do herdr workspace close $w >/dev/null; done
 fake() { # pane title state
   herdr pane run "$1" "printf '\\033]2;$2\\007'; sleep 999999" >/dev/null

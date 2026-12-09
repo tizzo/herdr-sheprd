@@ -1,6 +1,6 @@
 [package]
 name = "herdrmgr"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 description = "A TUI (and CLI) for moving herdr tabs between workspaces, keeping their split layouts"
 license = "MIT"
