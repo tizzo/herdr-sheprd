@@ -124,8 +124,8 @@ sheprd        # or: herdr-sheprd
 ```
 
 1. Highlight a tab with `j`/`k` and press `space` to select it, or click it.
-2. Press `m` and pick a destination workspace. To move it somewhere new, press
-   `n` and type a name.
+2. Press `m` and pick a destination workspace (`/` fuzzy-filters the list). To
+   move it somewhere new, press `n` and type a name.
 3. That's it. The tab, every pane in it, and the processes in those panes are
    now in the other workspace.
 
@@ -164,7 +164,7 @@ binary.
 | `space` | Select / unselect the tab under the cursor |
 | `a` | Select all visible tabs (press again to unselect) |
 | `/` | Search tabs in **all** workspaces (`enter` to keep, `esc` to clear) |
-| `m` / `enter` | Move the selection (or the cursor tab) to a workspace |
+| `m` / `enter` | Move the selection (or the cursor tab) to a workspace. In the picker, `j`/`k` or `↑`/`↓` to choose, `/` to fuzzy-filter, `n` for a new workspace, `esc` clears the filter then cancels |
 | `n` | Move the selection into a **new** workspace |
 | `c` | Create a workspace (selected tabs, if any, move into it) |
 | `g` / `o` | **Switch to** the cursor tab in herdr. sheprd stays open in its own tab |

@@ -33,6 +33,10 @@ enum Mode {
         cursor: usize,
         /// Tabs being moved, fixed when the picker opens.
         tabs: Vec<String>,
+        /// Fuzzy filter over workspace names, typed after `/`.
+        query: String,
+        /// Keys go to `query` (after `/`) rather than navigation.
+        typing: bool,
     },
     /// Right-click menu for one tab.
     Menu {
@@ -379,19 +383,13 @@ impl App {
             self.status = Some(("Nothing to move".into(), true));
             return;
         }
-        // Default to the first workspace that isn't a source of the move.
-        let src: HashSet<String> = tabs
-            .iter()
-            .filter_map(|id| self.snap.tab(id))
-            .map(|t| t.workspace_id.clone())
-            .collect();
-        let cursor = self
-            .snap
-            .workspaces
-            .iter()
-            .position(|w| !src.contains(&w.workspace_id))
-            .map_or(0, |i| i + 1);
-        self.mode = Mode::Dest { cursor, tabs };
+        let cursor = dest_default(&self.snap, &tabs);
+        self.mode = Mode::Dest {
+            cursor,
+            tabs,
+            query: String::new(),
+            typing: false,
+        };
     }
 
     fn menu_choose(&mut self, tab_id: String, i: usize) {
@@ -458,20 +456,61 @@ impl App {
                 }
                 _ => {}
             },
-            Mode::Dest { cursor, tabs } => {
-                let n = self.snap.workspaces.len() + 1;
+            Mode::Dest {
+                cursor,
+                tabs,
+                query,
+                typing,
+            } => {
+                let rows = dest_rows(&self.snap, query);
+                let n = rows.len();
+                let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+                let (down, up) = ((*cursor + 1) % n, (*cursor + n - 1) % n);
                 match k.code {
-                    KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
-                    KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1) % n,
-                    KeyCode::Up | KeyCode::Char('k') => *cursor = (*cursor + n - 1) % n,
+                    KeyCode::Down | KeyCode::Tab => *cursor = down,
+                    KeyCode::Up | KeyCode::BackTab => *cursor = up,
+                    KeyCode::Char('n' | 'j') if ctrl => *cursor = down,
+                    KeyCode::Char('p' | 'k') if ctrl => *cursor = up,
+                    KeyCode::Enter => {
+                        let row = rows.get(*cursor).copied().flatten();
+                        let tabs = std::mem::take(tabs);
+                        let query = std::mem::take(query);
+                        self.choose_dest(row, tabs, &query);
+                    }
+                    // Search mode: keys edit the query.
+                    _ if *typing => {
+                        match k.code {
+                            KeyCode::Esc => {
+                                query.clear();
+                                *typing = false;
+                            }
+                            KeyCode::Backspace if query.is_empty() => *typing = false,
+                            KeyCode::Backspace => drop(query.pop()),
+                            KeyCode::Char('u') if ctrl => query.clear(),
+                            KeyCode::Char(c) if !ctrl => query.push(c),
+                            _ => return,
+                        }
+                        // Typing jumps to the best match; clearing restores the default.
+                        *cursor = if query.is_empty() {
+                            dest_default(&self.snap, tabs)
+                        } else {
+                            0
+                        };
+                    }
+                    KeyCode::Char('/') => *typing = true,
+                    KeyCode::Char('j') => *cursor = down,
+                    KeyCode::Char('k') => *cursor = up,
+                    KeyCode::Char('g') | KeyCode::Home => *cursor = 0,
+                    KeyCode::Char('G') | KeyCode::End => *cursor = n - 1,
                     KeyCode::Char('n') => {
                         let tabs = std::mem::take(tabs);
                         self.open_new_name(tabs);
                     }
-                    KeyCode::Enter => {
-                        let (c, tabs) = (*cursor, std::mem::take(tabs));
-                        self.choose_dest(c, tabs);
+                    KeyCode::Esc if !query.is_empty() => {
+                        query.clear();
+                        *cursor = dest_default(&self.snap, tabs);
                     }
+                    KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
                     _ => {}
                 }
             }
@@ -520,10 +559,22 @@ impl App {
         }
     }
 
-    fn choose_dest(&mut self, c: usize, tabs: Vec<String>) {
-        if c == 0 {
-            self.open_new_name(tabs);
-        } else if let Some(w) = self.snap.workspaces.get(c - 1) {
+    /// `ws` is a workspace index, or None for "New workspace" (named `query`, if any).
+    fn choose_dest(&mut self, ws: Option<usize>, tabs: Vec<String>, query: &str) {
+        match ws {
+            None if !query.trim().is_empty() => {
+                self.mode = Mode::NewName {
+                    input: query.trim().to_string(),
+                    tabs,
+                }
+            }
+            None => self.open_new_name(tabs),
+            Some(i) => self.move_to_ws(i, tabs),
+        }
+    }
+
+    fn move_to_ws(&mut self, i: usize, tabs: Vec<String>) {
+        if let Some(w) = self.snap.workspaces.get(i) {
             let ws = w.workspace_id.clone();
             self.mode = Mode::Normal;
             self.status = Some(("Moving…".into(), false));
@@ -573,8 +624,8 @@ impl App {
 
     fn scroll(&mut self, pos: Position, delta: i64) {
         match &mut self.mode {
-            Mode::Dest { cursor, .. } => {
-                let n = self.snap.workspaces.len() as i64 + 1;
+            Mode::Dest { cursor, query, .. } => {
+                let n = dest_rows(&self.snap, query).len() as i64;
                 *cursor = (*cursor as i64 + delta).clamp(0, n - 1) as usize;
                 return;
             }
@@ -598,12 +649,19 @@ impl App {
                 self.mode = Mode::Normal;
                 return;
             }
-            Mode::Dest { cursor, tabs } => {
-                let n = self.snap.workspaces.len() + 1;
-                if let Some(i) = Self::row_at(self.modal_hit.get(), pos).filter(|&i| i < n) {
+            Mode::Dest {
+                cursor,
+                tabs,
+                query,
+                ..
+            } => {
+                let rows = dest_rows(&self.snap, query);
+                if let Some(i) = Self::row_at(self.modal_hit.get(), pos).filter(|&i| i < rows.len())
+                {
                     *cursor = i;
                     let tabs = std::mem::take(tabs);
-                    self.choose_dest(i, tabs);
+                    let query = std::mem::take(query);
+                    self.choose_dest(rows[i], tabs, &query);
                 } else if !in_modal {
                     self.mode = Mode::Normal;
                 }
@@ -915,7 +973,12 @@ impl App {
         self.draw_footer(f, footer);
 
         match &self.mode {
-            Mode::Dest { cursor, tabs } => self.draw_dest(f, *cursor, tabs),
+            Mode::Dest {
+                cursor,
+                tabs,
+                query,
+                typing,
+            } => self.draw_dest(f, *cursor, tabs, query, *typing),
             Mode::Menu { at, cursor, .. } => self.draw_menu(f, *at, *cursor),
             Mode::ConfirmClose { tab_id } => self.draw_confirm(f, tab_id),
             Mode::NewName { input, tabs } => self.draw_new_name(f, input, tabs.len()),
@@ -1263,11 +1326,20 @@ impl App {
         self.confirm_hit.set(Some((close, cancel)));
     }
 
-    fn draw_dest(&self, f: &mut Frame, cursor: usize, targets: &[String]) {
+    fn draw_dest(
+        &self,
+        f: &mut Frame,
+        cursor: usize,
+        targets: &[String],
+        query: &str,
+        typing: bool,
+    ) {
+        let rows = dest_rows(&self.snap, query);
+        // Size for the unfiltered list so the box doesn't jump while typing.
         let area = centered(
             f.area(),
             54,
-            (self.snap.workspaces.len() as u16 + 3).min(f.area().height - 2),
+            (self.snap.workspaces.len() as u16 + 5).min(f.area().height.saturating_sub(2)),
         );
         f.render_widget(Clear, area);
         let src: HashSet<_> = targets
@@ -1276,27 +1348,47 @@ impl App {
             .map(|t| t.workspace_id.clone())
             .collect();
 
-        let mut items = vec![ListItem::new(Line::from(vec![
-            Span::styled("＋ ", Style::new().fg(Color::Green).bold()),
-            Span::styled("New workspace…", Style::new().fg(Color::Green)),
-        ]))];
-        items.extend(self.snap.workspaces.iter().map(|w| {
-            let mut spans = vec![
-                Span::raw("  "),
-                Span::styled(w.label.clone(), Style::new().bold()),
-                Span::styled(
-                    format!("  {} tabs", w.tab_count),
-                    Style::new().fg(Color::DarkGray),
-                ),
-            ];
-            if src.len() == 1 && src.contains(&w.workspace_id) {
-                spans.push(Span::styled(
-                    "  (source)",
-                    Style::new().fg(Color::DarkGray).italic(),
-                ));
-            }
-            ListItem::new(Line::from(spans))
-        }));
+        let items: Vec<ListItem> = rows
+            .iter()
+            .map(|row| match row {
+                None if query.trim().is_empty() => ListItem::new(Line::from(vec![
+                    Span::styled("＋ ", Style::new().fg(Color::Green).bold()),
+                    Span::styled("New workspace…", Style::new().fg(Color::Green)),
+                ])),
+                None => ListItem::new(Line::from(vec![
+                    Span::styled("＋ ", Style::new().fg(Color::Green).bold()),
+                    Span::styled("New workspace ", Style::new().fg(Color::Green)),
+                    Span::styled(
+                        format!("“{}”", query.trim()),
+                        Style::new().fg(Color::Green).bold(),
+                    ),
+                ])),
+                Some(i) => {
+                    let w = &self.snap.workspaces[*i];
+                    let hits = fuzzy(query, &w.label).map(|(_, p)| p).unwrap_or_default();
+                    let mut spans = vec![Span::raw("  ")];
+                    for (ci, ch) in w.label.chars().enumerate() {
+                        let st = if hits.contains(&ci) {
+                            Style::new().bold().fg(Color::Yellow)
+                        } else {
+                            Style::new().bold()
+                        };
+                        spans.push(Span::styled(ch.to_string(), st));
+                    }
+                    spans.push(Span::styled(
+                        format!("  {} tabs", w.tab_count),
+                        Style::new().fg(Color::DarkGray),
+                    ));
+                    if src.len() == 1 && src.contains(&w.workspace_id) {
+                        spans.push(Span::styled(
+                            "  (source)",
+                            Style::new().fg(Color::DarkGray).italic(),
+                        ));
+                    }
+                    ListItem::new(Line::from(spans))
+                }
+            })
+            .collect();
 
         let what = if targets.len() == 1 {
             self.snap
@@ -1306,8 +1398,10 @@ impl App {
         } else {
             format!("{} tabs", targets.len())
         };
-        let dest_ws = cursor
-            .checked_sub(1)
+        let dest_ws = rows
+            .get(cursor)
+            .copied()
+            .flatten()
             .and_then(|i| self.snap.workspaces.get(i))
             .map(|w| w.workspace_id.as_str());
         let emptied = self.emptied_workspaces(targets, dest_ws);
@@ -1320,13 +1414,51 @@ impl App {
                 Line::from(format!(" closes empty: {} ", emptied.join(", "))).fg(Color::Yellow),
             );
         }
+        let inner = block.inner(area);
+        f.render_widget(block, area);
+        let [search, _, list_area] = Layout::vertical([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .areas(inner);
+        let prompt = if typing || !query.is_empty() {
+            Line::from(vec![
+                Span::styled(" / ", Style::new().fg(Color::Black).bg(Color::Yellow)),
+                Span::styled(
+                    format!(" {query}{}", if typing { "▏" } else { "" }),
+                    Style::new().bold(),
+                ),
+            ])
+        } else {
+            Line::from(Span::styled(
+                " j/k move · / search · n new · ⏎ move · esc cancel",
+                Style::new().fg(Color::DarkGray),
+            ))
+        };
+        f.render_widget(Paragraph::new(prompt), search);
+        f.render_widget(
+            Paragraph::new(Line::from("─".repeat(inner.width as usize)).fg(Color::DarkGray)),
+            Rect {
+                y: search.y + 1,
+                height: 1,
+                ..search
+            },
+        );
+
         let list = List::new(items)
-            .block(block)
             .highlight_style(hl(true))
             .highlight_symbol("▌");
         let mut st = ListState::default().with_selected(Some(cursor));
-        f.render_stateful_widget(list, area, &mut st);
-        self.modal_hit.set(Some((area, st.offset())));
+        f.render_stateful_widget(list, list_area, &mut st);
+        // row_at() expects a bordered area: report one whose inside is the list.
+        let hit = Rect {
+            x: list_area.x - 1,
+            y: list_area.y - 1,
+            width: list_area.width + 2,
+            height: list_area.height + 2,
+        };
+        self.modal_hit.set(Some((hit, st.offset())));
     }
 
     fn active_drag(&self) -> Option<&Drag> {
@@ -1407,6 +1539,103 @@ impl App {
     }
 }
 
+/// Index of the workspace the move picker starts on: the first one that
+/// isn't a source of the move (row 0 is "New workspace").
+fn dest_default(snap: &Snapshot, tabs: &[String]) -> usize {
+    let src: HashSet<&str> = tabs
+        .iter()
+        .filter_map(|id| snap.tab(id))
+        .map(|t| t.workspace_id.as_str())
+        .collect();
+    snap.workspaces
+        .iter()
+        .position(|w| !src.contains(w.workspace_id.as_str()))
+        .map_or(0, |i| i + 1)
+}
+
+/// Rows of the move picker: `None` is "New workspace", `Some(i)` a workspace
+/// index. Unfiltered, "New" comes first; filtered, matches come first, best
+/// first, and "New <query>" last.
+fn dest_rows(snap: &Snapshot, query: &str) -> Vec<Option<usize>> {
+    if query.trim().is_empty() {
+        return std::iter::once(None)
+            .chain((0..snap.workspaces.len()).map(Some))
+            .collect();
+    }
+    let mut hits: Vec<(i64, usize)> = snap
+        .workspaces
+        .iter()
+        .enumerate()
+        .filter_map(|(i, w)| fuzzy(query, &w.label).map(|(s, _)| (s, i)))
+        .collect();
+    hits.sort_by_key(|&(s, i)| (std::cmp::Reverse(s), i));
+    hits.into_iter()
+        .map(|(_, i)| Some(i))
+        .chain(std::iter::once(None))
+        .collect()
+}
+
+/// Case-insensitive fuzzy match: every query character must appear in
+/// `text` in order. Returns a score (higher is better) and the matched char
+/// positions. Rewards consecutive runs, word starts and an early first match.
+fn fuzzy(query: &str, text: &str) -> Option<(i64, Vec<usize>)> {
+    let q: Vec<char> = query
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect();
+    if q.is_empty() {
+        return Some((0, vec![]));
+    }
+    let t: Vec<char> = text.chars().collect();
+    let lower: Vec<char> = t
+        .iter()
+        .map(|c| c.to_lowercase().next().unwrap_or(*c))
+        .collect();
+    let word_start = |i: usize| {
+        i == 0 || !t[i - 1].is_alphanumeric() || (t[i - 1].is_lowercase() && t[i].is_uppercase())
+    };
+    // Try every start of the first character; keep the best greedy match.
+    let mut best: Option<(i64, Vec<usize>)> = None;
+    for start in (0..lower.len()).filter(|&i| lower[i] == q[0]) {
+        let mut pos = vec![start];
+        let mut j = start + 1;
+        for &qc in &q[1..] {
+            // Prefer a word start, else the next occurrence.
+            let rest = j..lower.len();
+            let next = rest
+                .clone()
+                .find(|&i| lower[i] == qc && (i == j || word_start(i)))
+                .or_else(|| rest.clone().find(|&i| lower[i] == qc));
+            match next {
+                Some(i) => {
+                    pos.push(i);
+                    j = i + 1;
+                }
+                None => break,
+            }
+        }
+        if pos.len() < q.len() {
+            continue;
+        }
+        let mut score = 100 - start.min(50) as i64;
+        for (k, &p) in pos.iter().enumerate() {
+            if word_start(p) {
+                score += 30;
+            }
+            if k > 0 {
+                let gap = (p - pos[k - 1] - 1) as i64;
+                score += if gap == 0 { 40 } else { -gap.min(20) };
+            }
+        }
+        score -= (t.len() as i64 - q.len() as i64).max(0);
+        if best.as_ref().is_none_or(|(b, _)| score > *b) {
+            best = Some((score, pos));
+        }
+    }
+    best
+}
+
 fn draw_help(f: &mut Frame) {
     let rows = [
         ("j/k ↑/↓", "move cursor (J/K page, Home/End or G)"),
@@ -1422,7 +1651,10 @@ fn draw_help(f: &mut Frame) {
         ("a", "select all visible tabs (toggle)"),
         ("esc", "clear search, then selection"),
         ("/", "search tabs in ALL workspaces (label, title, cwd)"),
-        ("m / enter", "move selection (or cursor tab) to a workspace"),
+        (
+            "m / enter",
+            "move selection (or cursor tab) to a workspace; / to filter",
+        ),
         ("n", "move selection into a new workspace"),
         (
             "c, ＋ button",
@@ -1505,5 +1737,34 @@ fn centered(area: Rect, w: u16, h: u16) -> Rect {
         y: area.y + (area.height - h) / 2,
         width: w,
         height: h,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fuzzy;
+
+    #[test]
+    fn fuzzy_matches_subsequence_case_insensitively() {
+        assert!(fuzzy("bil", "Billing").is_some());
+        assert!(fuzzy("BLNG", "billing").is_some());
+        assert!(fuzzy("pso", "Personal").is_some());
+        assert!(fuzzy("xyz", "Personal").is_none());
+        assert!(fuzzy("gnillib", "billing").is_none());
+        assert_eq!(fuzzy("", "anything").unwrap().0, 0);
+    }
+
+    #[test]
+    fn fuzzy_ranks_prefix_and_word_starts_higher() {
+        let s = |q, t| fuzzy(q, t).unwrap().0;
+        assert!(s("inf", "Infra") > s("inf", "Main fork"));
+        assert!(s("hs", "herdr-sheprd") > s("hs", "hashes"));
+        assert!(s("per", "Personal") > s("per", "Upper deck"));
+    }
+
+    #[test]
+    fn fuzzy_reports_positions() {
+        assert_eq!(fuzzy("hs", "herdr-sheprd").unwrap().1, vec![0, 6]);
+        assert_eq!(fuzzy("ops", "Ops").unwrap().1, vec![0, 1, 2]);
     }
 }
