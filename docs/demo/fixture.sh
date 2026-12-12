@@ -18,7 +18,9 @@ read -r IN INP INT < <(ws Inbox $H/code/billing-api | xargs)
 fake $INP "Refactor invoice PDF generation" working
 tab $IN auth-tests $H/code/web-app "Fix flaky auth integration tests" idle >/dev/null
 tab $IN "" $H/code/billing-api "Stripe webhook retries" blocked >/dev/null
-tab $IN dashboard $H/code/web-app "Dashboard dark mode polish" working >/dev/null
+DASH=$(tab $IN dashboard $H/code/web-app "Dashboard dark mode polish" working)
+# A resumable Claude session, so closing and reopening the tab can resume it.
+herdr pane report-agent-session "$DASH" --source herdr:claude --agent claude --agent-session-id demo-dashboard >/dev/null
 tab $IN "" $H/code/billing-api "Proration edge cases" idle >/dev/null
 tab $IN k8s $H/code/infra "Bump ingress-nginx chart" idle >/dev/null
 tab $IN meal-plan $H/notes "Plan meals for the week" idle >/dev/null

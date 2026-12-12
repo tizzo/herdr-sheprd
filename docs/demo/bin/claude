@@ -1,0 +1,8 @@
+#!/bin/sh
+# Stand-in for Claude Code in the demo recording. `sheprd reopen` resumes the
+# closed "dashboard" tab's session with `claude --resume demo-dashboard`; this
+# does what the real thing visibly does: set the terminal title and report
+# itself to herdr as a working agent.
+printf '\033]2;Dashboard dark mode polish\007'
+[ -n "$HERDR_PANE_ID" ] && herdr pane report-agent "$HERDR_PANE_ID" --source demo --agent claude --state working >/dev/null 2>&1
+while :; do sleep 3600; done

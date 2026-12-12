@@ -1,17 +1,23 @@
 #!/usr/bin/env bash
-# End-to-end tests for herdrmgr's `list` / `apply` / `move` against a real,
+# End-to-end tests for herdr-sheprd's CLI (list, apply, move, go, close, reopen) against a real,
 # throwaway herdr server (your own session is never touched).
 #
-# Usage: tests/e2e.sh [path/to/herdrmgr]     requires: herdr, jq
+# Usage: tests/e2e.sh [path/to/herdr-sheprd]     requires: herdr, jq
 set -uo pipefail
 
 ROOT=$(cd "$(dirname "$0")/.." && pwd)
-BIN=${1:-$ROOT/target/release/herdrmgr}
+BIN=${1:-$ROOT/target/release/herdr-sheprd}
 SESSION=hmgr-e2e-$$
 export DEMO_HOME HERDR_DEMO_SESSION=$SESSION
 DEMO_HOME=$(mktemp -d)
-unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_ENV HERDRMGR_DEBUG
+unset HERDR_PANE_ID HERDR_TAB_ID HERDR_WORKSPACE_ID HERDR_ENV HERDR_SHEPRD_DEBUG
 export HERDR_SOCKET_PATH="$HOME/.config/herdr/sessions/$SESSION/herdr.sock"
+export HERDR_SHEPRD_STATE_DIR="$DEMO_HOME/state"
+# A fake `claude` on the server's PATH records how `reopen` resumes sessions.
+mkdir -p "$DEMO_HOME/bin"
+printf '#!/bin/sh\necho "$@" >> "%s/claude-calls"\nexec sleep 600\n' "$DEMO_HOME" >"$DEMO_HOME/bin/claude"
+chmod +x "$DEMO_HOME/bin/claude"
+export PATH="$DEMO_HOME/bin:$PATH"
 
 "$ROOT/docs/demo/start-server.sh" "$SESSION" "$DEMO_HOME/.server" || exit 1
 cleanup() {
@@ -124,8 +130,72 @@ check "text report shows new IDs" 'grep -q "^moved $TF .terraform.: Ops -> Perso
 check "emptied workspace was closed" '[ -z "$(wsid Ops)" ] && ! herdr workspace list | jq -e ".result.workspaces[] | select(.label == \"Ops\")" >/dev/null'
 OUT=$(hm move "$(tid "Garden layout ideas")" --to billing)
 check "plain 'move' subcommand still works" 'grep -q "^moved 1 tab(s)" <<<"$OUT" && [ "$(hm list -w Billing | grep -c "^w")" -eq 4 ]'
+echo "== go / close / reopen"
+snapf() { herdr api snapshot | jq -r ".result.snapshot.$1"; }
+panes_of() { herdr api snapshot | jq -r --arg t "$1" '.result.snapshot.panes[] | select(.tab_id == $t) | .pane_id'; }
+tab_index() { hm list --json | jq -r --arg t "$1" --arg w "$2" '[.[] | select(.workspace_id == $w) | .tab_id] | index($t)'; }
+tab_focus() { herdr api snapshot | jq -c --arg t "$1" '.result.snapshot as $s | $s.layouts[] | select(.tab_id == $t) | {zoomed, i: ([.panes[].pane_id] | index($s.layouts[] | select(.tab_id == $t) | .focused_pane_id))}'; }
+
+PRO=$(tid "Proration edge cases")
+hm go --grep "proration edge" >/dev/null
+check "go --grep switches to the matching tab" '[ "$(snapf focused_tab_id)" = "$PRO" ]'
+LP2=$(panes_of "$NEW_LOGS" | sed -n 2p)
+hm go "$LP2" >/dev/null
+check "go <pane> focuses that exact pane" '[ "$(snapf focused_pane_id)" = "$LP2" ]'
+hm go personal >/dev/null
+check "go <workspace label> switches workspace" '[ "$(snapf focused_workspace_id)" = "$(wsid Personal)" ]'
+check "go to an unknown target fails" '! hm go nope 2>/dev/null'
+
+# The 2-pane logs tab: second pane runs a resumable Claude session, is focused and zoomed.
+herdr pane report-agent-session "$LP2" --source herdr:claude --agent claude --agent-session-id e2e-sess-1 >/dev/null
+herdr pane zoom "$LP2" --on >/dev/null
+hm go "$PRO" >/dev/null
+USER_PANE=$(snapf focused_pane_id)
+LOGS_WS=$(hm list --json | jq -r --arg t "$NEW_LOGS" '.[] | select(.tab_id == $t) | .workspace_id')
+LOGS_IDX=$(tab_index "$NEW_LOGS" "$LOGS_WS")
+LOGS_FOCUS=$(tab_focus "$NEW_LOGS")
+LOGS_LAYOUT=$(layout "$NEW_LOGS")
+check "setup: logs tab is zoomed on its 2nd pane" '[ "$LOGS_FOCUS" = "{\"zoomed\":true,\"i\":1}" ]'
+
+check "close without --yes off a terminal refuses" '! hm close "$NEW_LOGS" </dev/null 2>/dev/null && [ -n "$(hm list --json | jq -r --arg t "$NEW_LOGS" ".[] | select(.tab_id == \$t)")" ]'
+check "close of an unknown tab fails" '! hm close -y w99:t99 2>/dev/null'
+OWN_PANE=$(panes_of "$PRO" | head -1)
+check "refuses to close the tab sheprd runs in" '! HERDR_PANE_ID=$OWN_PANE hm close -y "$PRO" 2>/dev/null && [ "$(tid "Proration edge cases")" = "$PRO" ]'
+OUT=$(hm close -y "$NEW_LOGS")
+check "close reports the resumable session" 'grep -q "^closed $NEW_LOGS .logs. (2 pane(s), 1 resumable agent session(s))" <<<"$OUT"'
+check "closed tab is gone" '[ -z "$(tid "tail -f api.log")" ] && [ -z "$(panes_of "$NEW_LOGS")" ]'
+check "reopen --list shows it" 'hm reopen --list | grep -q "^$NEW_LOGS	.*	2 pane(s)	logs$"'
+OUT=$(hm reopen)
+# (logs was its workspace's only tab, so that workspace was recreated, under a new ID)
+REOPENED=$(hm list --json | jq -r '[.[] | select(.label == "logs")][0].tab_id')
+LOGS_WS=$(hm list --json | jq -r '[.[] | select(.label == "logs")][0].workspace_id')
+check "reopen reports the resumed session" 'grep -q "^reopened .logs. as $REOPENED in .*, resumed 1 agent session(s)$" <<<"$OUT"'
+check "reopened in the same workspace and position" '[ "$(tab_index "$REOPENED" "$LOGS_WS")" = "$LOGS_IDX" ]'
+check "reopened with the same split layout" '[ "$(layout "$REOPENED")" = "$LOGS_LAYOUT" ]'
+check "reopened with the same focused, zoomed pane" '[ "$(tab_focus "$REOPENED")" = "$LOGS_FOCUS" ]'
+check "your own focus didn't move" '[ "$(snapf focused_pane_id)" = "$USER_PANE" ]'
+for _ in $(seq 50); do [ -s "$DEMO_HOME/claude-calls" ] && break; sleep 0.1; done
+check "Claude session resumed in the right pane" 'grep -qx -- "--resume e2e-sess-1" "$DEMO_HOME/claude-calls" && [ "$(herdr pane read "$(panes_of "$REOPENED" | sed -n 2p)" | grep -c "claude --resume e2e-sess-1")" -ge 1 ]'
+check "undo stack is empty again" 'hm reopen --list | grep -qx "no closed tabs" && ! hm reopen 2>/dev/null'
+
+# Closing a workspace's only tab closes the workspace; reopen brings both back.
+hm move "$PRO" --new Solo >/dev/null
+SOLO_TAB=$(tid "Proration edge cases")
+herdr tab rename "$SOLO_TAB" proration >/dev/null
+ws_index() { herdr workspace list | jq -r --arg w "$1" '[.result.workspaces[].label] | index($w)'; }
+SOLO_IDX=$(ws_index Solo)
+hm close -y "$SOLO_TAB" >/dev/null
+check "closing the only tab closes its workspace" '[ "$(ws_index Solo)" = null ]'
+hm reopen >/dev/null
+check "reopen recreates the workspace in place" '[ "$(ws_index Solo)" = "$SOLO_IDX" ]'
+check "...with the tab and its label" '[ "$(hm list -w Solo | cut -f3 | tail -n +3)" = proration ]'
+OUT=$(hm close -y "$(hm list --json | jq -r '.[] | select(.label == "proration") | .tab_id')"; hm close -y "$(tid "Plan meals for the week")"; hm reopen; hm reopen)
+check "reopen is last-closed-first" '[ "$(grep -c "^reopened" <<<"$OUT")" -eq 2 ] && grep -A1 "^reopened .meal-plan." <<<"$OUT" | grep -q "^reopened .proration."'
+
 check "closed stdout pipe exits cleanly" '"$BIN" list | head -1 >/dev/null; [ "${PIPESTATUS[0]}" -eq 0 ]'
-check "--skill prints the skill" 'hm --skill | head -3 | grep -q "^name: herdrmgr$"'
+ALIAS="$(dirname "$BIN")/sheprd"
+check "sheprd alias lists the same tabs" '[ -x "$ALIAS" ] && diff <("$ALIAS" list) <(hm list) >/dev/null'
+check "--skill prints the skill" 'hm --skill | head -3 | grep -q "^name: herdr-sheprd$"'
 
 echo
 echo "$pass passed, $fail failed"

@@ -26,13 +26,14 @@ pub struct TabRow {
     pub current: bool,
 }
 
+#[derive(Default)]
 pub struct ListFilter {
     pub workspace: Option<String>,
     pub grep: Option<String>,
     pub status: Option<String>,
 }
 
-fn home_abbrev(path: &str) -> String {
+pub(crate) fn home_abbrev(path: &str) -> String {
     let Ok(home) = std::env::var("HOME") else {
         return path.to_string();
     };
@@ -203,7 +204,7 @@ pub struct Resolved {
 
 /// Look a workspace up by ID, then exact label, then case-insensitive label.
 /// Errors if a label is ambiguous; Ok(None) if nothing matches.
-fn resolve_workspace(snap: &Snapshot, key: &str) -> Result<Option<String>> {
+pub(crate) fn resolve_workspace(snap: &Snapshot, key: &str) -> Result<Option<String>> {
     if let Some(w) = snap.workspace(key) {
         return Ok(Some(w.workspace_id.clone()));
     }

@@ -1,6 +1,6 @@
 [package]
-name = "herdrmgr"
-version = "0.2.0"
+name = "herdr-sheprd"
+version = "0.3.0"
 edition = "2024"
 description = "A TUI (and CLI) for moving herdr tabs between workspaces, keeping their split layouts"
 license = "MIT"
@@ -8,6 +8,15 @@ repository = "https://github.com/tizzo/herdr-sheprd"
 readme = "README.md"
 keywords = ["herdr", "tui", "terminal", "workspace", "cli"]
 categories = ["command-line-utilities"]
+
+[[bin]]
+name = "herdr-sheprd"
+path = "src/main.rs"
+
+# Short alias: identical binary.
+[[bin]]
+name = "sheprd"
+path = "src/bin/sheprd.rs"
 
 [dependencies]
 anyhow = "1.0.105"

@@ -1,4 +1,4 @@
-# Render with:  DEMO_HOME=/tmp/demohome HERDRMGR_BIN=$(pwd)/target/release/herdrmgr vhs docs/demo/demo.tape
+# Render with:  DEMO_HOME=/tmp/demohome HERDR_SHEPRD_BIN=$(pwd)/target/release/sheprd vhs docs/demo/demo.tape
 # (run from the repo root after docs/demo/fixture.sh has populated the hmdemo session)
 
 Output "docs/demo.gif"
@@ -17,10 +17,10 @@ Enter
 Sleep 500ms
 Show
 
-Type "herdrmgr" Sleep 400ms
+Type "sheprd" Sleep 400ms
 Hide
 Ctrl+U
-Type "$HERDRMGR_BIN"
+Type "$HERDR_SHEPRD_BIN"
 Enter
 Sleep 1s
 Show
@@ -41,7 +41,7 @@ Enter Sleep 2s
 
 # Clear search, pick two web-app tabs, move them to a new workspace
 Escape Sleep 800ms
-Type "g" Sleep 400ms
+Type "K" Sleep 400ms
 Type " " Sleep 500ms
 Type " " Sleep 900ms
 Type "n" Sleep 600ms
@@ -50,13 +50,29 @@ Type "Web App" Sleep 600ms
 Enter Sleep 2s
 
 # Move one tab into an existing workspace via the picker
-Type "g" Sleep 400ms Down Sleep 700ms
+Type "K" Sleep 400ms Down Sleep 700ms
 Type "m" Sleep 1.5s
 Enter Sleep 2s
+
+# Tab menu on "dashboard" (a Claude session): switch herdr to it
+Type "/" Sleep 300ms
+Type "dashboard" Sleep 800ms
+Enter Sleep 500ms
+Type "." Sleep 1.5s
+Enter Sleep 1.8s
+
+# Close it (asks first), then undo: it comes back and Claude resumes
+Type "." Sleep 900ms
+Down Sleep 400ms Down Sleep 800ms
+Enter Sleep 3s
+Enter Sleep 2s
+Type "u" Sleep 3s
+Escape Sleep 600ms
 
 # Look at the result
 Left Sleep 500ms
 Down Sleep 900ms Down Sleep 900ms Down Sleep 900ms Down Sleep 1.2s
 Type "?" Sleep 2.5s
 Escape Sleep 600ms
+Hide
 Type "q" Sleep 800ms

@@ -1,5 +1,6 @@
 use crate::herdr::{Herdr, Snapshot, Tab};
 use crate::mover::{Dest, move_tabs};
+use crate::tabs;
 use anyhow::Result;
 use crossterm::event::{
     self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent,
@@ -30,6 +31,18 @@ enum Mode {
     Filter,
     Dest {
         cursor: usize,
+        /// Tabs being moved, fixed when the picker opens.
+        tabs: Vec<String>,
+    },
+    /// Right-click menu for one tab.
+    Menu {
+        tab_id: String,
+        at: Position,
+        cursor: usize,
+    },
+    /// "Close this tab?" dialog.
+    ConfirmClose {
+        tab_id: String,
     },
     /// Name a new workspace; `tabs` are moved into it (empty = just create it).
     NewName {
@@ -42,7 +55,11 @@ enum Mode {
 enum Action {
     Move(Vec<String>, Dest),
     Create(String),
+    Close(String),
+    Reopen,
 }
+
+const MENU: [&str; 3] = ["Switch to", "Move to…", "Close…"];
 
 struct Drag {
     tab_id: String,
@@ -71,6 +88,8 @@ pub struct App {
     tab_hit: Cell<Option<(Rect, usize)>>,
     modal_hit: Cell<Option<(Rect, usize)>>,
     button_hit: Cell<Option<Rect>>,
+    /// Close / Cancel buttons of the confirm dialog.
+    confirm_hit: Cell<Option<(Rect, Rect)>>,
 }
 
 impl App {
@@ -99,6 +118,7 @@ impl App {
             tab_hit: Cell::new(None),
             modal_hit: Cell::new(None),
             button_hit: Cell::new(None),
+            confirm_hit: Cell::new(None),
         })
     }
 
@@ -240,6 +260,8 @@ impl App {
     fn execute(&mut self, action: Action) {
         let (targets, dest) = match action {
             Action::Move(t, d) => (t, d),
+            Action::Close(id) => return self.close(&id),
+            Action::Reopen => return self.reopen(),
             Action::Create(name) => {
                 let r = self
                     .h
@@ -284,9 +306,115 @@ impl App {
         }
     }
 
-    /// Workspaces that would be left empty (and closed by herdr) by moving the targets.
-    fn emptied_workspaces(&self, dest_ws: Option<&str>) -> Vec<String> {
-        let targets: HashSet<_> = self.targets().into_iter().collect();
+    fn close(&mut self, id: &str) {
+        let r = tabs::close_tab(&self.h, &self.snap, id);
+        self.refresh();
+        self.status = Some(match r {
+            Ok(c) => {
+                self.selected.remove(id);
+                (format!("Closed “{}” · press u to undo", c.label), false)
+            }
+            Err(e) => (format!("{e:#}"), true),
+        });
+    }
+
+    fn reopen(&mut self) {
+        let r = tabs::reopen_last(&self.h);
+        self.refresh();
+        self.status = Some(match r {
+            Ok((c, r)) => {
+                self.show_tab(&r.workspace_id, &r.tab_id);
+                let resumed = match r.resumed {
+                    0 => String::new(),
+                    1 => ", resumed its agent session".into(),
+                    n => format!(", resumed {n} agent sessions"),
+                };
+                (format!("Reopened “{}”{resumed}", c.label), false)
+            }
+            Err(e) => (format!("{e:#}"), true),
+        });
+    }
+
+    /// Point the cursors at a tab (leaving any search).
+    fn show_tab(&mut self, ws: &str, tab: &str) {
+        if let Some(i) = self
+            .snap
+            .workspaces
+            .iter()
+            .position(|w| w.workspace_id == ws)
+        {
+            self.filter.clear();
+            self.ws_cursor = i;
+            self.focus = Focus::Tabs;
+            if let Some(j) = self.visible_tabs().iter().position(|t| t.tab_id == tab) {
+                self.tab_cursor = j;
+            }
+        }
+    }
+
+    fn switch_to(&mut self, id: &str) {
+        let label = self
+            .snap
+            .tab(id)
+            .map(|t| t.label.clone())
+            .unwrap_or_default();
+        self.status = Some(match tabs::switch_to(&self.h, &self.snap, id) {
+            Ok(_) => (format!("Switched herdr to “{label}”"), false),
+            Err(e) => (format!("{e:#}"), true),
+        });
+    }
+
+    /// Open the close dialog, unless it's the tab sheprd itself runs in.
+    fn ask_close(&mut self, id: String) {
+        if tabs::own_tab(&self.snap).as_deref() == Some(id.as_str()) {
+            self.mode = Mode::Normal;
+            self.status = Some(("That's the tab sheprd is running in".into(), true));
+        } else {
+            self.mode = Mode::ConfirmClose { tab_id: id };
+        }
+    }
+
+    fn open_dest(&mut self, tabs: Vec<String>) {
+        if tabs.is_empty() {
+            self.status = Some(("Nothing to move".into(), true));
+            return;
+        }
+        // Default to the first workspace that isn't a source of the move.
+        let src: HashSet<String> = tabs
+            .iter()
+            .filter_map(|id| self.snap.tab(id))
+            .map(|t| t.workspace_id.clone())
+            .collect();
+        let cursor = self
+            .snap
+            .workspaces
+            .iter()
+            .position(|w| !src.contains(&w.workspace_id))
+            .map_or(0, |i| i + 1);
+        self.mode = Mode::Dest { cursor, tabs };
+    }
+
+    fn menu_choose(&mut self, tab_id: String, i: usize) {
+        self.mode = Mode::Normal;
+        match i {
+            0 => self.switch_to(&tab_id),
+            1 => {
+                // Act on the selection if the clicked tab is part of it.
+                let tabs = if self.selected.contains(&tab_id) {
+                    self.targets()
+                } else {
+                    vec![tab_id]
+                };
+                self.open_dest(tabs);
+            }
+            2 => self.ask_close(tab_id),
+            _ => {}
+        }
+    }
+
+    /// Workspaces that would be left empty (and closed by herdr) by moving `tabs`.
+    fn emptied_workspaces(&self, tabs: &[String], dest_ws: Option<&str>) -> Vec<String> {
+        let targets: HashSet<_> = tabs.iter().cloned().collect();
         self.snap
             .workspaces
             .iter()
@@ -330,20 +458,45 @@ impl App {
                 }
                 _ => {}
             },
-            Mode::Dest { cursor } => {
+            Mode::Dest { cursor, tabs } => {
                 let n = self.snap.workspaces.len() + 1;
                 match k.code {
                     KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
                     KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1) % n,
                     KeyCode::Up | KeyCode::Char('k') => *cursor = (*cursor + n - 1) % n,
-                    KeyCode::Char('n') => self.open_new_name(self.targets()),
+                    KeyCode::Char('n') => {
+                        let tabs = std::mem::take(tabs);
+                        self.open_new_name(tabs);
+                    }
                     KeyCode::Enter => {
-                        let c = *cursor;
-                        self.choose_dest(c);
+                        let (c, tabs) = (*cursor, std::mem::take(tabs));
+                        self.choose_dest(c, tabs);
                     }
                     _ => {}
                 }
             }
+            Mode::Menu { tab_id, cursor, .. } => match k.code {
+                KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+                KeyCode::Down | KeyCode::Char('j') => *cursor = (*cursor + 1) % MENU.len(),
+                KeyCode::Up | KeyCode::Char('k') => {
+                    *cursor = (*cursor + MENU.len() - 1) % MENU.len()
+                }
+                KeyCode::Enter => {
+                    let (id, c) = (std::mem::take(tab_id), *cursor);
+                    self.menu_choose(id, c);
+                }
+                _ => {}
+            },
+            Mode::ConfirmClose { tab_id } => match k.code {
+                KeyCode::Char('y') | KeyCode::Enter => {
+                    let id = std::mem::take(tab_id);
+                    self.mode = Mode::Normal;
+                    self.status = Some(("Closing…".into(), false));
+                    self.pending = Some(Action::Close(id));
+                }
+                KeyCode::Char('n') | KeyCode::Esc | KeyCode::Char('q') => self.mode = Mode::Normal,
+                _ => {}
+            },
             Mode::NewName { input, tabs } => match k.code {
                 KeyCode::Esc => self.mode = Mode::Normal,
                 KeyCode::Backspace => {
@@ -367,14 +520,14 @@ impl App {
         }
     }
 
-    fn choose_dest(&mut self, c: usize) {
+    fn choose_dest(&mut self, c: usize, tabs: Vec<String>) {
         if c == 0 {
-            self.open_new_name(self.targets());
+            self.open_new_name(tabs);
         } else if let Some(w) = self.snap.workspaces.get(c - 1) {
             let ws = w.workspace_id.clone();
             self.mode = Mode::Normal;
             self.status = Some(("Moving…".into(), false));
-            self.pending = Some(Action::Move(self.targets(), Dest::Workspace(ws)));
+            self.pending = Some(Action::Move(tabs, Dest::Workspace(ws)));
         }
     }
 
@@ -404,6 +557,7 @@ impl App {
         };
         match m.kind {
             MouseEventKind::Down(MouseButton::Left) => self.mouse_down(pos),
+            MouseEventKind::Down(MouseButton::Right) => self.right_click(pos),
             MouseEventKind::Drag(MouseButton::Left) => {
                 if let Some(d) = &mut self.drag {
                     d.pos = pos;
@@ -419,7 +573,7 @@ impl App {
 
     fn scroll(&mut self, pos: Position, delta: i64) {
         match &mut self.mode {
-            Mode::Dest { cursor } => {
+            Mode::Dest { cursor, .. } => {
                 let n = self.snap.workspaces.len() as i64 + 1;
                 *cursor = (*cursor as i64 + delta).clamp(0, n - 1) as usize;
                 return;
@@ -444,13 +598,39 @@ impl App {
                 self.mode = Mode::Normal;
                 return;
             }
-            Mode::Dest { cursor } => {
+            Mode::Dest { cursor, tabs } => {
                 let n = self.snap.workspaces.len() + 1;
                 if let Some(i) = Self::row_at(self.modal_hit.get(), pos).filter(|&i| i < n) {
                     *cursor = i;
-                    self.choose_dest(i);
+                    let tabs = std::mem::take(tabs);
+                    self.choose_dest(i, tabs);
                 } else if !in_modal {
                     self.mode = Mode::Normal;
+                }
+                return;
+            }
+            Mode::Menu { tab_id, .. } => {
+                if let Some(i) = Self::row_at(self.modal_hit.get(), pos).filter(|&i| i < MENU.len())
+                {
+                    let id = std::mem::take(tab_id);
+                    self.menu_choose(id, i);
+                } else {
+                    self.mode = Mode::Normal;
+                }
+                return;
+            }
+            Mode::ConfirmClose { tab_id } => {
+                match self.confirm_hit.get() {
+                    Some((close, _)) if close.contains(pos) => {
+                        let id = std::mem::take(tab_id);
+                        self.mode = Mode::Normal;
+                        self.status = Some(("Closing…".into(), false));
+                        self.pending = Some(Action::Close(id));
+                    }
+                    Some((_, cancel)) if cancel.contains(pos) || !in_modal => {
+                        self.mode = Mode::Normal
+                    }
+                    _ => {}
                 }
                 return;
             }
@@ -493,6 +673,34 @@ impl App {
                 pos,
                 active: false,
             });
+        }
+    }
+
+    fn right_click(&mut self, pos: Position) {
+        if !matches!(self.mode, Mode::Normal | Mode::Filter | Mode::Menu { .. }) {
+            return;
+        }
+        self.drag = None;
+        let Some(i) = Self::row_at(self.tab_hit.get(), pos) else {
+            self.mode = Mode::Normal;
+            return;
+        };
+        if i >= self.visible_tabs().len() {
+            self.mode = Mode::Normal;
+            return;
+        }
+        self.focus = Focus::Tabs;
+        self.tab_cursor = i;
+        if let Some(id) = self.cursor_tab().map(|t| t.tab_id.clone()) {
+            // Open just below and right of the pointer so the row stays readable.
+            self.mode = Mode::Menu {
+                tab_id: id,
+                at: Position {
+                    x: pos.x + 1,
+                    y: pos.y + 1,
+                },
+                cursor: 0,
+            };
         }
     }
 
@@ -590,7 +798,7 @@ impl App {
             KeyCode::Up | KeyCode::Char('k') => self.step(-1, tabs_len),
             KeyCode::PageDown | KeyCode::Char('J') => self.step(10, tabs_len),
             KeyCode::PageUp | KeyCode::Char('K') => self.step(-10, tabs_len),
-            KeyCode::Home | KeyCode::Char('g') => self.step(-10_000, tabs_len),
+            KeyCode::Home => self.step(-10_000, tabs_len),
             KeyCode::End | KeyCode::Char('G') => self.step(10_000, tabs_len),
             KeyCode::Char(' ') => {
                 if let Some(id) = self.cursor_tab().map(|t| t.tab_id.clone()) {
@@ -618,24 +826,7 @@ impl App {
             KeyCode::Enter | KeyCode::Char('m')
                 if self.focus == Focus::Tabs || k.code == KeyCode::Char('m') =>
             {
-                if self.targets().is_empty() {
-                    self.status = Some(("Nothing to move".into(), true));
-                } else {
-                    // Default to the first workspace that isn't a source of the move.
-                    let src: HashSet<String> = self
-                        .targets()
-                        .iter()
-                        .filter_map(|id| self.snap.tab(id))
-                        .map(|t| t.workspace_id.clone())
-                        .collect();
-                    let cursor = self
-                        .snap
-                        .workspaces
-                        .iter()
-                        .position(|w| !src.contains(&w.workspace_id))
-                        .map_or(0, |i| i + 1);
-                    self.mode = Mode::Dest { cursor };
-                }
+                self.open_dest(self.targets());
             }
             KeyCode::Enter => self.focus = Focus::Tabs,
             KeyCode::Char('n') | KeyCode::Char('N') => {
@@ -645,12 +836,32 @@ impl App {
                 }
             }
             KeyCode::Char('c') => self.open_create(),
-            KeyCode::Char('o') => {
+            KeyCode::Char('g') | KeyCode::Char('o') => {
                 if let Some(t) = self.cursor_tab().map(|t| t.tab_id.clone()) {
-                    self.status = Some(match self.h.call(&["tab", "focus", &t]) {
-                        Ok(_) => (format!("Focused {t} in herdr"), false),
-                        Err(e) => (format!("{e:#}"), true),
-                    });
+                    self.switch_to(&t);
+                }
+            }
+            KeyCode::Char('x') | KeyCode::Delete => {
+                if let Some(t) = self.cursor_tab().map(|t| t.tab_id.clone()) {
+                    self.ask_close(t);
+                }
+            }
+            KeyCode::Char('u') => {
+                self.status = Some(("Reopening…".into(), false));
+                self.pending = Some(Action::Reopen);
+            }
+            KeyCode::Menu | KeyCode::Char('.') => {
+                // Keyboard equivalent of right-click, next to the cursor row.
+                if let (Some(t), Some((area, offset))) = (
+                    self.cursor_tab().map(|t| t.tab_id.clone()),
+                    self.tab_hit.get(),
+                ) {
+                    let y = area.y + 1 + (self.tab_cursor.saturating_sub(offset)) as u16;
+                    self.mode = Mode::Menu {
+                        tab_id: t,
+                        at: Position { x: area.x + 4, y },
+                        cursor: 0,
+                    };
                 }
             }
             _ => {}
@@ -704,7 +915,9 @@ impl App {
         self.draw_footer(f, footer);
 
         match &self.mode {
-            Mode::Dest { cursor } => self.draw_dest(f, *cursor),
+            Mode::Dest { cursor, tabs } => self.draw_dest(f, *cursor, tabs),
+            Mode::Menu { at, cursor, .. } => self.draw_menu(f, *at, *cursor),
+            Mode::ConfirmClose { tab_id } => self.draw_confirm(f, tab_id),
             Mode::NewName { input, tabs } => self.draw_new_name(f, input, tabs.len()),
             Mode::Help => draw_help(f),
             _ => {}
@@ -873,8 +1086,7 @@ impl App {
                 .snap
                 .panes_in(&t.tab_id)
                 .map(|p| {
-                    let home = std::env::var("HOME").unwrap_or_default();
-                    let cwd = p.cwd.clone().unwrap_or_default().replacen(&home, "~", 1);
+                    let cwd = crate::plan::home_abbrev(p.cwd.as_deref().unwrap_or_default());
                     Line::from(vec![
                         status_glyph(p.agent_status.as_deref()),
                         Span::styled(
@@ -918,9 +1130,10 @@ impl App {
                 ("a", "all"),
                 ("m/⏎", "move"),
                 ("n", "move→new"),
-                ("c", "new ws"),
                 ("/", "search"),
-                ("o", "open"),
+                ("g", "go to"),
+                ("x", "close"),
+                ("u", "undo"),
                 ("?", "help"),
                 ("q", "quit"),
             ]),
@@ -928,8 +1141,129 @@ impl App {
         f.render_widget(Paragraph::new(line), area);
     }
 
-    fn draw_dest(&self, f: &mut Frame, cursor: usize) {
-        let targets = self.targets();
+    fn draw_menu(&self, f: &mut Frame, at: Position, cursor: usize) {
+        let full = f.area();
+        let (w, h) = (16u16, MENU.len() as u16 + 2);
+        let area = Rect {
+            x: at.x.min(full.width.saturating_sub(w)),
+            y: if at.y + h <= full.height {
+                at.y
+            } else {
+                at.y.saturating_sub(h - 1)
+            },
+            width: w.min(full.width),
+            height: h.min(full.height),
+        };
+        f.render_widget(Clear, area);
+        let items: Vec<ListItem> = MENU
+            .iter()
+            .map(|m| {
+                let style = if m.starts_with("Close") {
+                    Style::new().fg(Color::Red)
+                } else {
+                    Style::new()
+                };
+                ListItem::new(Line::from(format!(" {m}")).style(style))
+            })
+            .collect();
+        let list = List::new(items)
+            .block(
+                Block::bordered()
+                    .border_type(BorderType::Rounded)
+                    .border_style(Style::new().fg(ACCENT)),
+            )
+            .highlight_style(hl(true));
+        let mut st = ListState::default().with_selected(Some(cursor));
+        f.render_stateful_widget(list, area, &mut st);
+        self.modal_hit.set(Some((area, 0)));
+    }
+
+    fn draw_confirm(&self, f: &mut Frame, tab_id: &str) {
+        let Some(t) = self.snap.tab(tab_id) else {
+            return;
+        };
+        let panes: Vec<_> = self.snap.panes_in(tab_id).collect();
+        let mut lines = vec![Line::from("")];
+        for p in &panes {
+            let what = p.agent.clone().unwrap_or_else(|| "shell".into());
+            let title = p.terminal_title_stripped.clone().unwrap_or_default();
+            let cwd = crate::plan::home_abbrev(p.cwd.as_deref().unwrap_or_default());
+            lines.push(Line::from(vec![
+                Span::raw("  "),
+                status_glyph(p.agent_status.as_deref()),
+                Span::styled(format!(" {what:<8}"), Style::new().fg(ACCENT)),
+                Span::styled(format!("{cwd}  "), Style::new().fg(Color::Blue)),
+                Span::styled(title, Style::new().fg(Color::DarkGray)),
+            ]));
+        }
+        let resumable = panes
+            .iter()
+            .filter(|p| tabs::resume_command(p).is_some())
+            .count();
+        lines.push(Line::from(""));
+        lines.push(Line::from(
+            "  Ends every process in this tab. Undo (u) brings back the",
+        ));
+        lines.push(Line::from(if resumable > 0 {
+            "  layout, folders, label and position, and resumes agent sessions."
+        } else {
+            "  layout, folders, label and position, but not running programs."
+        }));
+        lines.push(Line::from(""));
+        let ws_gone = self.snap.tabs_in(&t.workspace_id).count() == 1;
+        if ws_gone {
+            let name = self
+                .snap
+                .workspace(&t.workspace_id)
+                .map(|w| w.label.clone())
+                .unwrap_or_default();
+            lines.insert(
+                lines.len() - 1,
+                Line::from(format!("  Last tab in “{name}”: the workspace closes too."))
+                    .fg(Color::Yellow),
+            );
+        }
+        let h = lines.len() as u16 + 3;
+        let area = centered(f.area(), 72, h);
+        self.modal_hit.set(Some((area, 0)));
+        f.render_widget(Clear, area);
+        let block = Block::bordered()
+            .border_type(BorderType::Rounded)
+            .border_style(Style::new().fg(Color::Red))
+            .title(Line::from(format!(" Close “{}”? ", t.label)).bold())
+            .title_bottom(Line::from(" y/⏎ close · n/esc cancel ").fg(Color::DarkGray));
+        f.render_widget(Paragraph::new(lines).block(block), area);
+
+        // Buttons on the last inner row.
+        let y = (area.y + area.height).saturating_sub(3);
+        let close = Rect {
+            x: (area.x + area.width).saturating_sub(25),
+            y,
+            width: 11,
+            height: 1,
+        };
+        let cancel = Rect {
+            x: (area.x + area.width).saturating_sub(13),
+            y,
+            width: 10,
+            height: 1,
+        };
+        f.render_widget(
+            Paragraph::new(" Close ")
+                .centered()
+                .style(Style::new().fg(Color::White).bg(Color::Red).bold()),
+            close,
+        );
+        f.render_widget(
+            Paragraph::new(" Cancel ")
+                .centered()
+                .style(Style::new().fg(Color::Black).bg(Color::Gray)),
+            cancel,
+        );
+        self.confirm_hit.set(Some((close, cancel)));
+    }
+
+    fn draw_dest(&self, f: &mut Frame, cursor: usize, targets: &[String]) {
         let area = centered(
             f.area(),
             54,
@@ -976,7 +1310,7 @@ impl App {
             .checked_sub(1)
             .and_then(|i| self.snap.workspaces.get(i))
             .map(|w| w.workspace_id.as_str());
-        let emptied = self.emptied_workspaces(dest_ws);
+        let emptied = self.emptied_workspaces(targets, dest_ws);
         let mut block = Block::bordered()
             .border_type(BorderType::Rounded)
             .border_style(Style::new().fg(ACCENT))
@@ -1075,7 +1409,7 @@ impl App {
 
 fn draw_help(f: &mut Frame) {
     let rows = [
-        ("j/k ↑/↓", "move cursor (J/K page, g/G ends)"),
+        ("j/k ↑/↓", "move cursor (J/K page, Home/End or G)"),
         ("h/l ←/→ tab", "switch between workspaces and tabs"),
         (
             "space, click",
@@ -1094,16 +1428,19 @@ fn draw_help(f: &mut Frame) {
             "c, ＋ button",
             "create a workspace (takes the selection along)",
         ),
-        ("o", "focus the cursor tab in herdr"),
+        ("g, o", "switch herdr to the cursor tab (sheprd stays open)"),
+        ("right-click, .", "tab menu: Switch to · Move to… · Close…"),
+        ("x, delete", "close the cursor tab (asks first)"),
+        ("u", "undo close: reopen the last closed tab"),
         ("r", "refresh now (auto-refreshes every 3s)"),
         ("q, /exit", "quit"),
     ];
-    let area = centered(f.area(), 72, rows.len() as u16 + 5);
+    let area = centered(f.area(), 84, rows.len() as u16 + 5);
     f.render_widget(Clear, area);
     let mut lines = vec![Line::from("")];
     lines.extend(rows.iter().map(|(k, d)| {
         Line::from(vec![
-            Span::styled(format!("  {k:<14}"), Style::new().fg(ACCENT).bold()),
+            Span::styled(format!("  {k:<16}"), Style::new().fg(ACCENT).bold()),
             Span::raw(*d),
         ])
     }));
@@ -1112,7 +1449,7 @@ fn draw_help(f: &mut Frame) {
     let block = Block::bordered()
         .border_type(BorderType::Rounded)
         .border_style(Style::new().fg(ACCENT))
-        .title(" herdrmgr ".bold());
+        .title(" herdr-sheprd ".bold());
     f.render_widget(
         Paragraph::new(lines)
             .wrap(Wrap { trim: false })

@@ -48,9 +48,9 @@ jobs:
         if: runner.os != 'Windows'
         shell: bash
         run: |
-          name=herdrmgr-${{ matrix.target }}
+          name=herdr-sheprd-${{ matrix.target }}
           mkdir "$name"
-          cp target/${{ matrix.target }}/release/herdrmgr README.md LICENSE "$name"/
+          cp target/${{ matrix.target }}/release/herdr-sheprd target/${{ matrix.target }}/release/sheprd README.md LICENSE "$name"/
           tar czf "$name.tar.gz" "$name"
           shasum -a 256 "$name.tar.gz" > "$name.tar.gz.sha256"
           echo "ASSET=$name.tar.gz" >> "$GITHUB_ENV"
@@ -58,9 +58,9 @@ jobs:
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          $name = "herdrmgr-${{ matrix.target }}"
+          $name = "herdr-sheprd-${{ matrix.target }}"
           New-Item -ItemType Directory $name | Out-Null
-          Copy-Item target/${{ matrix.target }}/release/herdrmgr.exe, README.md, LICENSE $name
+          Copy-Item target/${{ matrix.target }}/release/herdr-sheprd.exe, target/${{ matrix.target }}/release/sheprd.exe, README.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
           "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
