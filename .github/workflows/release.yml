@@ -63,7 +63,8 @@ jobs:
           Copy-Item target/${{ matrix.target }}/release/herdr-sheprd.exe, target/${{ matrix.target }}/release/sheprd.exe, README.md, LICENSE $name
           Compress-Archive -Path $name -DestinationPath "$name.zip"
           $hash = (Get-FileHash "$name.zip" -Algorithm SHA256).Hash.ToLower()
-          "$hash  $name.zip" | Out-File -Encoding ascii "$name.zip.sha256"
+          # LF line ending so `shasum -c` / `sha256sum -c` work on macOS and Linux too.
+          [IO.File]::WriteAllText("$PWD/$name.zip.sha256", "$hash  $name.zip`n")
           "ASSET=$name.zip" | Out-File -Append -Encoding utf8 $env:GITHUB_ENV
 
       - uses: actions/upload-artifact@v4
